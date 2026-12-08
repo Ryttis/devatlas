@@ -49,7 +49,12 @@ requests in process; they do not call ChatGPT or use a real account.
    DEVATLAS_MCP_INTROSPECTION_CLIENT_ID=devatlas-resource
    DEVATLAS_MCP_INTROSPECTION_CLIENT_SECRET=<store privately>
    DEVATLAS_MCP_OWNER_SUBJECT=<exact stable subject from this issuer>
+   DEVATLAS_MCP_ADDITIONAL_SUBJECT=<optional: one more exact subject to allow>
    ```
+
+   `DEVATLAS_MCP_ADDITIONAL_SUBJECT` is optional. When unset, only the owner
+   subject is accepted, as before. When set, exactly the owner and this one
+   additional subject are accepted; every other subject is rejected.
 
    Run `bin/devatlas-mcp` on the agent runner host, under the account that
    can read its private state directory. Use the same `XDG_STATE_HOME` as the

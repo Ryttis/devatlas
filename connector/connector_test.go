@@ -52,7 +52,7 @@ func TestMCPReadOnlyHandoff(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(claims)
 	}))
 	defer idp.Close()
-	h := connector(runStore{dir}, accessConfig{resource, issuer, idp.URL, "connector", "test-secret", "owner"}, idp.Client())
+	h := connector(runStore{dir}, accessConfig{resource, issuer, idp.URL, "connector", "test-secret", "owner", ""}, idp.Client())
 	call := func(token, body string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18643/mcp", strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")
@@ -107,5 +107,84 @@ func TestMCPReadOnlyHandoff(t *testing.T) {
 	w = call("valid", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_agent_run","arguments":{"run_id":"../secret"}}}`)
 	if !strings.Contains(w.Body.String(), `"isError":true`) {
 		t.Fatalf("invalid run ID: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestAdditionalSubject(t *testing.T) {
+	const resource = "https://connector.example/mcp"
+	const issuer = "https://identity.example"
+	idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, secret, ok := r.BasicAuth()
+		if !ok || user != "connector" || secret != "test-secret" || r.Method != http.MethodPost {
+			http.Error(w, "bad introspection request", http.StatusUnauthorized)
+			return
+		}
+		claims := map[string]any{"active": true, "iss": issuer, "aud": []string{resource},
+			"scope": readScope, "token_type": "Bearer", "exp": time.Now().Add(time.Minute).Unix()}
+		switch r.FormValue("token") {
+		case "owner_token":
+			claims["sub"] = "owner"
+		case "additional_token":
+			claims["sub"] = "second"
+		case "excluded_token":
+			claims["sub"] = "intruder"
+		case "additional_no_scope":
+			claims["sub"] = "second"
+			claims["scope"] = "other:read"
+		default:
+			sub, defect, found := strings.Cut(r.FormValue("token"), ":")
+			if !found {
+				claims["active"] = false
+				break
+			}
+			claims["sub"] = sub
+			switch defect {
+			case "inactive":
+				claims["active"] = false
+			case "expired":
+				claims["exp"] = time.Now().Add(-time.Hour).Unix()
+			case "bad_issuer":
+				claims["iss"] = "https://attacker.example"
+			case "bad_audience":
+				claims["aud"] = []string{"https://other.example/mcp"}
+			case "bad_type":
+				claims["token_type"] = "refresh_token"
+			}
+		}
+		_ = json.NewEncoder(w).Encode(claims)
+	}))
+	defer idp.Close()
+	call := func(h http.Handler, token string) *httptest.ResponseRecorder {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18643/mcp", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		r.Header.Set("MCP-Protocol-Version", "2025-11-25")
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	with := connector(runStore{t.TempDir()},
+		accessConfig{resource, issuer, idp.URL, "connector", "test-secret", "owner", "second"}, idp.Client())
+	expect := map[string]int{
+		"owner_token": 200, "additional_token": 200, "excluded_token": 401, "additional_no_scope": 403,
+	}
+	for _, sub := range []string{"owner", "second"} {
+		for _, defect := range []string{"inactive", "expired", "bad_issuer", "bad_audience", "bad_type"} {
+			expect[sub+":"+defect] = 401
+		}
+	}
+	for token, want := range expect {
+		if w := call(with, token); w.Code != want {
+			t.Errorf("with additional, %q: got %d want %d: %s", token, w.Code, want, w.Body.String())
+		}
+	}
+	without := connector(runStore{t.TempDir()},
+		accessConfig{resource, issuer, idp.URL, "connector", "test-secret", "owner", ""}, idp.Client())
+	for token, want := range map[string]int{"owner_token": 200, "additional_token": 401} {
+		if w := call(without, token); w.Code != want {
+			t.Errorf("without additional, %q: got %d want %d: %s", token, w.Code, want, w.Body.String())
+		}
 	}
 }

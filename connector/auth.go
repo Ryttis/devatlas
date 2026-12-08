@@ -16,7 +16,11 @@ import (
 const readScope = "runs:read"
 
 type accessConfig struct {
-	resource, issuer, introspection, clientID, clientSecret, owner string
+	resource, issuer, introspection, clientID, clientSecret, owner, additional string
+}
+
+func (cfg accessConfig) subjectAllowed(subject string) bool {
+	return subject == cfg.owner || (cfg.additional != "" && subject == cfg.additional)
 }
 
 type tokenClaims struct {
@@ -64,7 +68,7 @@ func (cfg accessConfig) verifyWith(client *http.Client) auth.TokenVerifier {
 		var claims tokenClaims
 		if err != nil || len(data) > maxClaims || json.Unmarshal(data, &claims) != nil ||
 			!claims.Active || !strings.EqualFold(claims.Type, "Bearer") ||
-			claims.Issuer != cfg.issuer || claims.Subject != cfg.owner ||
+			claims.Issuer != cfg.issuer || !cfg.subjectAllowed(claims.Subject) ||
 			!audienceMatches(claims.Audience, cfg.resource) || claims.Expiry <= time.Now().Unix() {
 			return nil, auth.ErrInvalidToken
 		}

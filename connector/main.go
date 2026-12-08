@@ -81,6 +81,7 @@ func configFromEnv() (runStore, accessConfig, error) {
 		clientID:      os.Getenv("DEVATLAS_MCP_INTROSPECTION_CLIENT_ID"),
 		clientSecret:  os.Getenv("DEVATLAS_MCP_INTROSPECTION_CLIENT_SECRET"),
 		owner:         os.Getenv("DEVATLAS_MCP_OWNER_SUBJECT"),
+		additional:    os.Getenv("DEVATLAS_MCP_ADDITIONAL_SUBJECT"),
 	}
 	for _, pair := range []struct{ key, value string }{
 		{"DEVATLAS_MCP_RESOURCE_URL", cfg.resource}, {"DEVATLAS_MCP_OAUTH_ISSUER", cfg.issuer},
