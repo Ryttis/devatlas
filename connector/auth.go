@@ -14,6 +14,7 @@ import (
 )
 
 const readScope = "runs:read"
+const controlScope = "lab:s0:control"
 
 type accessConfig struct {
 	resource, issuer, introspection, clientID, clientSecret, owner, additional string
@@ -21,6 +22,15 @@ type accessConfig struct {
 
 func (cfg accessConfig) subjectAllowed(subject string) bool {
 	return subject == cfg.owner || (cfg.additional != "" && subject == cfg.additional)
+}
+
+// controlAllowed reports whether a verified token may see and call the lab
+// control tools: only the configured additional subject (never the owner)
+// holding both the read and the control scope.
+func (cfg accessConfig) controlAllowed(info *auth.TokenInfo) bool {
+	return info != nil && cfg.additional != "" && cfg.additional != cfg.owner &&
+		info.UserID == cfg.additional && slices.Contains(info.Scopes, readScope) &&
+		slices.Contains(info.Scopes, controlScope)
 }
 
 type tokenClaims struct {
