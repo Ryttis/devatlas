@@ -52,11 +52,10 @@ func connector(store runStore, cfg accessConfig, client *http.Client) http.Handl
 	return connectorWithLab(store, cfg, client, newLabRunner())
 }
 
-// connectorWithLab serves the read-only catalog to every authorized client and
-// a separate catalog adding the lab S0 control tools only to tokens that pass
-// cfg.controlAllowed. Each control tool re-checks authorization when called.
+// connectorWithLab serves one discoverable tool catalog to authorized clients.
+// Each control tool independently requires the additional subject and control scope.
 func connectorWithLab(store runStore, cfg accessConfig, client *http.Client, lab *labRunner) http.Handler {
-	server, control := readServer(store), readServer(store)
+	control := readServer(store)
 	allowed := func(ctx context.Context, req *mcp.CallToolRequest) error {
 		info := auth.TokenInfoFromContext(ctx)
 		if info == nil && req != nil && req.Extra != nil {
@@ -92,12 +91,7 @@ func connectorWithLab(store runStore, cfg accessConfig, client *http.Client, lab
 			}
 			return nil, lab.stop(in.ID), nil
 		})
-	stream := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
-		if cfg.controlAllowed(auth.TokenInfoFromContext(r.Context())) {
-			return control
-		}
-		return server
-	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: 32 << 10})
+	stream := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return control }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: 32 << 10})
 	publicURL, _ := url.Parse(cfg.resource) // validated at startup
 	metadataURL := publicURL.ResolveReference(&url.URL{Path: metadataPath}).String()
 	requireToken := auth.RequireBearerToken(cfg.verifyWith(client), &auth.RequireBearerTokenOptions{

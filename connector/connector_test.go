@@ -87,7 +87,7 @@ func TestMCPReadOnlyHandoff(t *testing.T) {
 			Tools []struct{ Name string } `json:"tools"`
 		} `json:"result"`
 	}
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &catalog) != nil || len(catalog.Result.Tools) != 2 {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &catalog) != nil || len(catalog.Result.Tools) != 5 {
 		t.Fatalf("tools/list: %d %s", w.Code, w.Body.String())
 	}
 	w = call("valid", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_agent_runs","arguments":{"limit":1}}}`)

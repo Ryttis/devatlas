@@ -283,12 +283,12 @@ func TestLabControlCatalog(t *testing.T) {
 	controlCalls := [][2]string{{"start_lab_s0", `{}`}, {"get_lab_s0_status", `{}`},
 		{"stop_lab_s0", `{"run_id":"s0-0000000000000000"}`}}
 	for _, token := range []string{"reader", "owner_control", "second_read"} {
-		if got := names(token); !slices.Equal(got, []string{"get_agent_run", "list_agent_runs"}) {
+		if got := names(token); !slices.Equal(got, []string{"get_agent_run", "get_lab_s0_status", "list_agent_runs", "start_lab_s0", "stop_lab_s0"}) {
 			t.Errorf("%s catalog: %v", token, got)
 		}
 		for _, request := range controlCalls {
 			body := tool(token, request[0], request[1]).Body.String()
-			if strings.Contains(body, `"structuredContent"`) || strings.Contains(body, `"stage"`) {
+			if (!strings.Contains(body, `"isError":true`) && !strings.Contains(body, `"error":`)) || strings.Contains(body, `"structuredContent"`) || strings.Contains(body, `"stage"`) {
 				t.Errorf("%s %s was not denied: %s", token, request[0], body)
 			}
 		}
