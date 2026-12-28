@@ -2,11 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -90,12 +93,6 @@ func TestLabEntrypointBlocked(t *testing.T) {
 		}},
 		{"group writable", "entrypoint_writable", func(r *labRunner) error { return os.Chmod(r.script, 0o620) }},
 		{"other writable", "entrypoint_writable", func(r *labRunner) error { return os.Chmod(r.script, 0o602) }},
-		{"wrong owner", "entrypoint_wrong_owner", func(r *labRunner) error {
-			r.loaded = true
-			r.state = labStatus{Stage: "idle"}
-			r.uid++
-			return nil
-		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -403,10 +400,161 @@ func TestLabUntrustedStateBlocksStart(t *testing.T) {
 func TestLabStateWrongOwnerBlocksStart(t *testing.T) {
 	r := labFixture(t, "exit 0\n", time.Minute)
 	r.uid++
-	if got := r.start(); got.Stage != "blocked" || got.Reason != "state_requires_operator" {
+	if got := r.start(); got.Stage != "blocked" || got.Reason != "state_unavailable" {
 		t.Fatalf("start: %+v", got)
 	}
 	if got := r.status(); got.Reason != "state_invalid" {
 		t.Fatalf("status: %+v", got)
 	}
+}
+
+func TestLabEntrypointWrongOwner(t *testing.T) {
+	r := labFixture(t, "exit 0\n", time.Minute)
+	r.uid++
+	if reason := r.entrypointReason(); reason != "entrypoint_wrong_owner" {
+		t.Fatalf("reason: %s", reason)
+	}
+}
+
+func TestLabTwoRunners(t *testing.T) {
+	a := labFixture(t, labSlowFixture, time.Minute)
+	b := &labRunner{python: a.python, script: a.script, dir: a.dir, uid: a.uid, timeout: a.timeout}
+	started := a.start()
+	if started.Stage != "running" {
+		t.Fatalf("start: %+v", started)
+	}
+	if got := b.status(); got.Stage != "running" || got.ID != started.ID {
+		t.Fatalf("status from second process: %+v", got)
+	}
+	if got := b.start(); got.Stage != "blocked" || got.Reason != "already_running" {
+		t.Fatalf("second start: %+v", got)
+	}
+	if got := b.stop(started.ID); got.Stage != "blocked" {
+		t.Fatalf("second runner stopped unowned process: %+v", got)
+	}
+	a.stop(started.ID)
+	if got := labSettle(a); got.Stage != "stopped" {
+		t.Fatalf("settled: %+v", got)
+	}
+}
+
+func TestLabRevalidatesState(t *testing.T) {
+	r := labFixture(t, "exit 0\n", time.Minute)
+	if got := r.status(); got.Stage != "idle" {
+		t.Fatalf("status: %+v", got)
+	}
+	if err := os.MkdirAll(r.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.dir, labStateFile), []byte("invalid"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.start(); got.Stage != "blocked" || got.Reason != "state_requires_operator" {
+		t.Fatalf("start after corruption: %+v", got)
+	}
+}
+
+func TestLabRevalidatesTerminalState(t *testing.T) {
+	r := labFixture(t, "exit 0\n", time.Minute)
+	r.start()
+	finished := labSettle(r)
+	if finished.Stage != "succeeded" {
+		t.Fatalf("finished: %+v", finished)
+	}
+	finished.Stage = "running"
+	data, _ := json.Marshal(finished)
+	if err := os.WriteFile(filepath.Join(r.dir, labStateFile), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.start(); got.Stage != "blocked" || got.Reason != "state_requires_operator" {
+		t.Fatalf("start after stale replacement: %+v", got)
+	}
+}
+
+func TestLabParentDeathHelper(t *testing.T) {
+	dir := os.Getenv("DEVATLAS_TEST_LAB_PARENT_DIR")
+	if dir == "" {
+		t.Skip("subprocess helper only")
+	}
+	r := &labRunner{python: "/bin/sh", script: filepath.Join(dir, "fixture.sh"), dir: filepath.Join(dir, "state"), uid: os.Geteuid(), timeout: time.Minute}
+	if got := r.start(); got.Stage != "running" {
+		t.Fatalf("helper start: %+v", got)
+	}
+	time.Sleep(30 * time.Second)
+}
+
+func fixtureChildAlive(pid int) (bool, error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	text := string(data)
+	i := strings.LastIndexByte(text, ')')
+	if i < 0 || len(text) <= i+2 {
+		return false, fmt.Errorf("invalid proc stat")
+	}
+	return text[i+2] != 'Z' && text[i+2] != 'X', nil
+}
+
+func TestLabChildDiesWithParent(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "child.pid")
+	body := fmt.Sprintf("echo $$ > %q\nexec sleep 30\n", marker)
+	if err := os.WriteFile(filepath.Join(dir, "fixture.sh"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLabParentDeathHelper$")
+	cmd.Env = append(os.Environ(), "DEVATLAS_TEST_LAB_PARENT_DIR="+dir)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	pid := 0
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(marker)
+		if err == nil {
+			pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+			if pid > 1 {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pid <= 1 {
+		t.Fatal("fixture child PID unavailable")
+	}
+	child, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Release()
+	if alive, err := fixtureChildAlive(pid); err != nil || !alive {
+		t.Fatalf("child was not alive before parent termination: %v %v", alive, err)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		alive, err := fixtureChildAlive(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !alive {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = child.Kill() // cleanup only the test's own fixture if the assertion fails
+	t.Fatal("fixture child survived parent death")
 }

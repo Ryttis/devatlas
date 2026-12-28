@@ -25,8 +25,11 @@ const (
 	labScript    = "/home/rytis/code/document-intelligence-lab/scripts/s0-local-analysis.py"
 	labStateDir  = "/home/rytis/document-intelligence-runs/lab-s0"
 	labStateFile = "state.json"
+	labLockFile  = "run.lock"
 	labTimeout   = 600 * time.Second
 )
+
+var errLabLocked = errors.New("lab run already locked")
 
 var labRunID = regexp.MustCompile(`^s0-[0-9a-f]{16}$`)
 
@@ -57,7 +60,6 @@ type labRunner struct {
 	timeout             time.Duration
 
 	mu       sync.Mutex
-	loaded   bool
 	state    labStatus
 	cancel   context.CancelFunc
 	stopping bool
@@ -160,13 +162,9 @@ func (r *labRunner) readState() ([]byte, error) {
 	return data, nil
 }
 
-// load reads persisted state once per process. A run still recorded as running
-// belonged to an earlier process: it is marked failed and left unsignalled.
-func (r *labRunner) load() {
-	if r.loaded {
-		return
-	}
-	r.loaded = true
+// load revalidates persisted state. A stale running record is marked failed
+// only while the caller holds the exclusive run lock; no PID is signalled.
+func (r *labRunner) load(markStale bool) {
 	r.state = labStatus{Stage: "idle"}
 	data, err := r.readState()
 	if errors.Is(err, fs.ErrNotExist) {
@@ -179,7 +177,7 @@ func (r *labRunner) load() {
 		return
 	}
 	r.state = s
-	if s.Stage == "running" {
+	if s.Stage == "running" && markStale {
 		r.finish("failed", "interrupted_by_restart")
 	}
 }
@@ -221,6 +219,43 @@ func (r *labRunner) persist() error {
 	return err
 }
 
+// acquireLock holds one process-shared lock across launch and child exit.
+func (r *labRunner) acquireLock() (*os.File, error) {
+	if !r.trustedParents(r.dir) {
+		return nil, errors.New("untrusted state path")
+	}
+	if err := os.MkdirAll(r.dir, 0o700); err != nil {
+		return nil, err
+	}
+	root, err := r.stateRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	lock, err := root.OpenFile(labLockFile, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	info, err := lock.Stat()
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || !ok || int(st.Uid) != r.uid || st.Nlink != 1 || info.Mode().Perm()&0o077 != 0 {
+		lock.Close()
+		return nil, errors.New("untrusted lab lock")
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errLabLocked
+		}
+		return nil, err
+	}
+	return lock, nil
+}
+
 // finish records a terminal stage. The caller holds r.mu.
 func (r *labRunner) finish(stage, reason string) {
 	r.state.Stage, r.state.Reason, r.state.UpdatedAt = stage, reason, labNow()
@@ -234,10 +269,24 @@ func (r *labRunner) finish(stage, reason string) {
 func (r *labRunner) start() labStatus {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.load()
 	if r.cancel != nil {
 		return labStatus{Stage: "blocked", Reason: "already_running"}
 	}
+	lock, err := r.acquireLock()
+	if errors.Is(err, errLabLocked) {
+		return labStatus{Stage: "blocked", Reason: "already_running"}
+	}
+	if err != nil {
+		return labStatus{Stage: "blocked", Reason: "state_unavailable"}
+	}
+	release := true
+	defer func() {
+		if release {
+			_ = lock.Close()
+		}
+	}()
+	// Never use cached state to authorize a new launch.
+	r.load(true)
 	switch r.state.Reason {
 	case "interrupted_by_restart", "state_invalid", "state_unavailable":
 		return labStatus{Stage: "blocked", Reason: "state_requires_operator"}
@@ -258,21 +307,27 @@ func (r *labRunner) start() labStatus {
 	ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
 	cmd := exec.CommandContext(ctx, r.python, r.script)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
+	// If the connector crashes, Linux kills the child. Inheriting the lock
+	// also prevents another connector from launching before that child exits.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd.ExtraFiles = []*os.File{lock}
 	if cmd.Start() != nil {
 		cancel()
 		r.finish("failed", "start_failed")
 		return r.state
 	}
 	r.cancel = cancel
-	go r.wait(ctx, cmd)
+	release = false
+	go r.wait(ctx, cmd, lock)
 	return r.state
 }
 
 // wait reaps the owned child and records why it ended.
-func (r *labRunner) wait(ctx context.Context, cmd *exec.Cmd) {
+func (r *labRunner) wait(ctx context.Context, cmd *exec.Cmd, lock *os.File) {
 	err := cmd.Wait()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	defer lock.Close()
 	switch {
 	case err == nil:
 		r.finish("succeeded", "")
@@ -291,7 +346,6 @@ func (r *labRunner) wait(ctx context.Context, cmd *exec.Cmd) {
 func (r *labRunner) stop(id string) labStatus {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.load()
 	if r.cancel == nil {
 		return labStatus{Stage: "blocked", Reason: "not_running"}
 	}
@@ -308,6 +362,22 @@ func (r *labRunner) stop(id string) labStatus {
 func (r *labRunner) status() labStatus {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.load()
+	if r.cancel != nil {
+		return r.state
+	}
+	r.load(false)
+	if r.state.Stage != "running" {
+		return r.state
+	}
+	lock, err := r.acquireLock()
+	if errors.Is(err, errLabLocked) {
+		return r.state
+	}
+	if err != nil {
+		return labStatus{Stage: "blocked", Reason: "state_unavailable"}
+	}
+	defer lock.Close()
+	// Only mark an interrupted run while holding its exclusive lock.
+	r.load(true)
 	return r.state
 }
