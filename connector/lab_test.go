@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -283,7 +285,7 @@ func TestLabControlCatalog(t *testing.T) {
 	controlCalls := [][2]string{{"start_lab_s0", `{}`}, {"get_lab_s0_status", `{}`},
 		{"stop_lab_s0", `{"run_id":"s0-0000000000000000"}`}}
 	for _, token := range []string{"reader", "owner_control", "second_read"} {
-		if got := names(token); !slices.Equal(got, []string{"get_agent_run", "get_lab_s0_status", "list_agent_runs", "start_lab_s0", "stop_lab_s0"}) {
+		if got := names(token); !slices.Equal(got, []string{"get_agent_run", "get_lab_s0_status", "get_registered_job_result", "get_registered_job_status", "list_agent_runs", "list_registered_jobs", "start_lab_s0", "start_registered_job", "stop_lab_s0", "stop_registered_job"}) {
 			t.Errorf("%s catalog: %v", token, got)
 		}
 		for _, request := range controlCalls {
@@ -299,7 +301,7 @@ func TestLabControlCatalog(t *testing.T) {
 	if w := call("control_only", toolsList); w.Code != 403 {
 		t.Fatalf("control scope without read scope: %d %s", w.Code, w.Body.String())
 	}
-	want := []string{"get_agent_run", "get_lab_s0_status", "list_agent_runs", "start_lab_s0", "stop_lab_s0"}
+	want := []string{"get_agent_run", "get_lab_s0_status", "get_registered_job_result", "get_registered_job_status", "list_agent_runs", "list_registered_jobs", "start_lab_s0", "start_registered_job", "stop_lab_s0", "stop_registered_job"}
 	if got := names("controller"); !slices.Equal(got, want) {
 		t.Fatalf("control catalog: %v", got)
 	}
@@ -485,8 +487,8 @@ func TestLabParentDeathHelper(t *testing.T) {
 
 func fixtureChildAlive(pid int) (bool, error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if os.IsNotExist(err) {
-		return false, nil
+	if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
+		return false, nil // /proc can race with the process being reaped.
 	}
 	if err != nil {
 		return false, err

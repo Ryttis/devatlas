@@ -25,6 +25,18 @@ type getInput struct {
 	ID string `json:"run_id" jsonschema:"Run ID returned by list_agent_runs"`
 }
 
+type legacyLabStatus struct {
+	ID        string `json:"run_id,omitempty"`
+	Stage     string `json:"stage"`
+	StartedAt string `json:"started_at,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+func legacyStatus(s labStatus) legacyLabStatus {
+	return legacyLabStatus{s.ID, s.Stage, s.StartedAt, s.UpdatedAt, s.Reason}
+}
+
 type stopInput struct {
 	ID string `json:"run_id" jsonschema:"Current run ID returned by start_lab_s0 or get_lab_s0_status"`
 }
@@ -55,7 +67,12 @@ func connector(store runStore, cfg accessConfig, client *http.Client) http.Handl
 // connectorWithLab serves one discoverable tool catalog to authorized clients.
 // Each control tool independently requires the additional subject and control scope.
 func connectorWithLab(store runStore, cfg accessConfig, client *http.Client, lab *labRunner) http.Handler {
+	return connectorWithJobs(store, cfg, client, lab, newRegisteredJobs(lab))
+}
+
+func connectorWithJobs(store runStore, cfg accessConfig, client *http.Client, lab *labRunner, jobs *registeredJobs) http.Handler {
 	control := readServer(store)
+	addRegisteredJobTools(control, cfg, jobs)
 	allowed := func(ctx context.Context, req *mcp.CallToolRequest) error {
 		info := auth.TokenInfoFromContext(ctx)
 		if info == nil && req != nil && req.Extra != nil {
@@ -68,28 +85,28 @@ func connectorWithLab(store runStore, cfg accessConfig, client *http.Client, lab
 	}
 	mcp.AddTool(control, &mcp.Tool{Name: "start_lab_s0", Title: "Start lab S0 analysis",
 		Description: "Start the fixed local Lab S0 analysis. Takes no input. Only one run may be active; a blocked start executes nothing."},
-		func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, labStatus, error) {
+		func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, legacyLabStatus, error) {
 			if err := allowed(ctx, req); err != nil {
-				return nil, labStatus{}, err
+				return nil, legacyLabStatus{}, err
 			}
-			return nil, lab.start(), nil
+			return nil, legacyStatus(lab.start()), nil
 		})
 	mcp.AddTool(control, &mcp.Tool{Name: "get_lab_s0_status", Title: "Get lab S0 status",
 		Description: "Read the latest Lab S0 run ID, stage, timestamps, and fixed reason code. Never returns process output or paths.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
-		func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, labStatus, error) {
+		func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, legacyLabStatus, error) {
 			if err := allowed(ctx, req); err != nil {
-				return nil, labStatus{}, err
+				return nil, legacyLabStatus{}, err
 			}
-			return nil, lab.status(), nil
+			return nil, legacyStatus(lab.status()), nil
 		})
 	mcp.AddTool(control, &mcp.Tool{Name: "stop_lab_s0", Title: "Stop lab S0 analysis",
 		Description: "Stop the active Lab S0 run started by this connector process. Requires its current run ID."},
-		func(ctx context.Context, req *mcp.CallToolRequest, in stopInput) (*mcp.CallToolResult, labStatus, error) {
+		func(ctx context.Context, req *mcp.CallToolRequest, in stopInput) (*mcp.CallToolResult, legacyLabStatus, error) {
 			if err := allowed(ctx, req); err != nil {
-				return nil, labStatus{}, err
+				return nil, legacyLabStatus{}, err
 			}
-			return nil, lab.stop(in.ID), nil
+			return nil, legacyStatus(lab.stop(in.ID)), nil
 		})
 	stream := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return control }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: 32 << 10})
 	publicURL, _ := url.Parse(cfg.resource) // validated at startup
@@ -106,7 +123,7 @@ func connectorWithLab(store runStore, cfg accessConfig, client *http.Client, lab
 			AuthorizationServers []string `json:"authorization_servers"`
 			ScopesSupported      []string `json:"scopes_supported"`
 			BearerMethods        []string `json:"bearer_methods_supported"`
-		}{cfg.resource, []string{cfg.issuer}, []string{readScope, controlScope}, []string{"header"}})
+		}{cfg.resource, []string{cfg.issuer}, []string{readScope, controlScope, jobsControlScope}, []string{"header"}})
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

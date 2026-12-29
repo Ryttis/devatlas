@@ -15,6 +15,7 @@ import (
 
 const readScope = "runs:read"
 const controlScope = "lab:s0:control"
+const jobsControlScope = "jobs:control"
 
 type accessConfig struct {
 	resource, issuer, introspection, clientID, clientSecret, owner, additional string
@@ -28,9 +29,17 @@ func (cfg accessConfig) subjectAllowed(subject string) bool {
 // control tools: only the configured additional subject (never the owner)
 // holding both the read and the control scope.
 func (cfg accessConfig) controlAllowed(info *auth.TokenInfo) bool {
+	return cfg.hasControlScope(info, controlScope)
+}
+
+func (cfg accessConfig) jobsControlAllowed(info *auth.TokenInfo) bool {
+	return cfg.hasControlScope(info, jobsControlScope)
+}
+
+func (cfg accessConfig) hasControlScope(info *auth.TokenInfo, scope string) bool {
 	return info != nil && cfg.additional != "" && cfg.additional != cfg.owner &&
 		info.UserID == cfg.additional && slices.Contains(info.Scopes, readScope) &&
-		slices.Contains(info.Scopes, controlScope)
+		slices.Contains(info.Scopes, scope)
 }
 
 type tokenClaims struct {

@@ -31,13 +31,13 @@ const (
 
 var errLabLocked = errors.New("lab run already locked")
 
-var labRunID = regexp.MustCompile(`^s0-[0-9a-f]{16}$`)
+var labRunID = regexp.MustCompile(`^(s0-[0-9a-f]{16}|job-[0-9a-f]{32})$`)
 
 // labReasons lists every persistable stage with its fixed reason codes.
 var labReasons = map[string][]string{
 	"running":   {""},
 	"succeeded": {""},
-	"failed":    {"start_failed", "nonzero_exit", "interrupted_by_restart", "state_unavailable"},
+	"failed":    {"start_failed", "nonzero_exit", "interrupted_by_restart", "state_unavailable", "invalid_result"},
 	"timed_out": {"timeout"},
 	"stopped":   {"stopped_by_request"},
 }
@@ -45,11 +45,13 @@ var labReasons = map[string][]string{
 // labStatus is the only lab data persisted or returned to clients: no process
 // output, paths, PIDs, or other private content.
 type labStatus struct {
-	ID        string `json:"run_id,omitempty"`
-	Stage     string `json:"stage"`
-	StartedAt string `json:"started_at,omitempty"`
-	UpdatedAt string `json:"updated_at,omitempty"`
-	Reason    string `json:"reason,omitempty"`
+	ID        string           `json:"run_id,omitempty"`
+	Stage     string           `json:"stage"`
+	StartedAt string           `json:"started_at,omitempty"`
+	UpdatedAt string           `json:"updated_at,omitempty"`
+	Reason    string           `json:"reason,omitempty"`
+	Revision  string           `json:"revision,omitempty"`
+	Metrics   map[string]int64 `json:"metrics,omitempty"`
 }
 
 // labRunner owns at most one child process. cancel is non-nil only while this
@@ -58,6 +60,9 @@ type labRunner struct {
 	python, script, dir string
 	uid                 int
 	timeout             time.Duration
+	// These are set only by the server-side registered job manager.
+	registeredID, revision, scriptSHA, sharedDir string
+	resultKeys                                   []string
 
 	mu       sync.Mutex
 	state    labStatus
@@ -172,7 +177,9 @@ func (r *labRunner) load(markStale bool) {
 	}
 	var s labStatus
 	if err != nil || json.Unmarshal(data, &s) != nil || !labRunID.MatchString(s.ID) ||
-		!slices.Contains(labReasons[s.Stage], s.Reason) || !labTime(s.StartedAt) || !labTime(s.UpdatedAt) {
+		!slices.Contains(labReasons[s.Stage], s.Reason) || !labTime(s.StartedAt) || !labTime(s.UpdatedAt) ||
+		(r.registeredID != "" && (s.ID != r.registeredID || !validRegisteredState(s))) ||
+		(r.registeredID == "" && (s.Revision != "" || s.Metrics != nil || !legacyRunID.MatchString(s.ID))) {
 		r.state = labStatus{Stage: "failed", Reason: "state_invalid"}
 		return
 	}
@@ -260,33 +267,47 @@ func (r *labRunner) acquireLock() (*os.File, error) {
 func (r *labRunner) finish(stage, reason string) {
 	r.state.Stage, r.state.Reason, r.state.UpdatedAt = stage, reason, labNow()
 	if err := r.persist(); err != nil {
-		r.state.Stage, r.state.Reason = "failed", "state_unavailable"
+		r.state.Stage, r.state.Reason, r.state.Metrics = "failed", "state_unavailable", nil
 	}
 }
 
 // start launches the fixed entrypoint once, detached from any HTTP request,
-// with a minimal fixed environment, no captured output, and no retry.
+// with a minimal fixed environment and no retry. Legacy S0 discards output;
+// registered jobs capture only a bounded numeric result for validation.
 func (r *labRunner) start() labStatus {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.cancel != nil {
+		if r.registeredID != "" {
+			return r.state
+		} // idempotent request
 		return labStatus{Stage: "blocked", Reason: "already_running"}
 	}
 	lock, err := r.acquireLock()
 	if errors.Is(err, errLabLocked) {
+		if r.registeredID != "" {
+			r.load(false)
+			if r.state.ID == r.registeredID {
+				return r.state
+			}
+		}
 		return labStatus{Stage: "blocked", Reason: "already_running"}
 	}
 	if err != nil {
 		return labStatus{Stage: "blocked", Reason: "state_unavailable"}
 	}
+	locks := []*os.File{lock}
 	release := true
 	defer func() {
 		if release {
-			_ = lock.Close()
+			closeJobLocks(locks)
 		}
 	}()
 	// Never use cached state to authorize a new launch.
 	r.load(true)
+	if r.registeredID != "" && r.state.ID == r.registeredID {
+		return r.state // never rerun the same request, including failure/restart
+	}
 	switch r.state.Reason {
 	case "interrupted_by_restart", "state_invalid", "state_unavailable":
 		return labStatus{Stage: "blocked", Reason: "state_requires_operator"}
@@ -294,12 +315,30 @@ func (r *labRunner) start() labStatus {
 	if reason := r.entrypointReason(); reason != "" {
 		return labStatus{Stage: "blocked", Reason: reason}
 	}
-	id := make([]byte, 8)
-	if _, err := rand.Read(id); err != nil {
-		return labStatus{Stage: "blocked", Reason: "state_unavailable"}
+	id := r.registeredID
+	if id != "" {
+		if !approvedEntrypoint(r.script, r.scriptSHA, r.uid) {
+			return labStatus{Stage: "blocked", Reason: "entrypoint_revision_mismatch"}
+		}
+		// Use the SAME machine-wide lock as legacy S0. The per-run lock
+		// additionally makes stale-state reconciliation independent of other jobs.
+		global, err := (&labRunner{dir: r.sharedDir, uid: r.uid}).acquireLock()
+		if errors.Is(err, errLabLocked) {
+			return labStatus{Stage: "blocked", Reason: "already_running"}
+		}
+		if err != nil {
+			return labStatus{Stage: "blocked", Reason: "state_unavailable"}
+		}
+		locks = append(locks, global)
+	} else {
+		random := make([]byte, 8)
+		if _, err := rand.Read(random); err != nil {
+			return labStatus{Stage: "blocked", Reason: "state_unavailable"}
+		}
+		id = "s0-" + hex.EncodeToString(random)
 	}
 	previous, now := r.state, labNow()
-	r.state = labStatus{ID: "s0-" + hex.EncodeToString(id), Stage: "running", StartedAt: now, UpdatedAt: now}
+	r.state = labStatus{ID: id, Stage: "running", StartedAt: now, UpdatedAt: now, Revision: r.revision}
 	if r.persist() != nil {
 		r.state = previous
 		return labStatus{Stage: "blocked", Reason: "state_unavailable"}
@@ -310,7 +349,21 @@ func (r *labRunner) start() labStatus {
 	// If the connector crashes, Linux kills the child. Inheriting the lock
 	// also prevents another connector from launching before that child exits.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	cmd.ExtraFiles = []*os.File{lock}
+	cmd.ExtraFiles = locks
+	var output *metricCapture
+	if r.registeredID != "" {
+		output = &metricCapture{}
+		cmd.Stdout = output
+		cmd.SysProcAttr.Setpgid = true
+		cmd.Cancel = func() error {
+			err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			if errors.Is(err, syscall.ESRCH) {
+				return os.ErrProcessDone
+			}
+			return err
+		}
+		cmd.WaitDelay = 2 * time.Second
+	}
 	if cmd.Start() != nil {
 		cancel()
 		r.finish("failed", "start_failed")
@@ -318,18 +371,26 @@ func (r *labRunner) start() labStatus {
 	}
 	r.cancel = cancel
 	release = false
-	go r.wait(ctx, cmd, lock)
+	go r.wait(ctx, cmd, locks, output)
 	return r.state
 }
 
 // wait reaps the owned child and records why it ended.
-func (r *labRunner) wait(ctx context.Context, cmd *exec.Cmd, lock *os.File) {
+func (r *labRunner) wait(ctx context.Context, cmd *exec.Cmd, locks []*os.File, output *metricCapture) {
 	err := cmd.Wait()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	defer lock.Close()
+	defer closeJobLocks(locks)
 	switch {
 	case err == nil:
+		if output != nil {
+			metrics, ok := output.metrics(r.resultKeys)
+			if !ok {
+				r.finish("failed", "invalid_result")
+				break
+			}
+			r.state.Metrics = metrics
+		}
 		r.finish("succeeded", "")
 	case r.stopping:
 		r.finish("stopped", "stopped_by_request")
